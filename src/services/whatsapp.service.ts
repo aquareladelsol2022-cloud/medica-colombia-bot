@@ -1,8 +1,7 @@
-import { makeWASocket, useMultiFileAuthState, DisconnectReason, downloadMediaMessage, Browsers } from '@whiskeysockets/baileys';
+import { makeWASocket, useMultiFileAuthState, DisconnectReason, downloadMediaMessage, Browsers, fetchLatestWaWebVersion, fetchLatestBaileysVersion } from '@whiskeysockets/baileys';
 import qrcode from 'qrcode-terminal';
 import fs from 'fs';
 import path from 'path';
-import os from 'os';
 import pino from 'pino';
 
 export let sock: any = null;
@@ -11,6 +10,29 @@ export let isWhatsAppConnected: boolean = false;
 export const botMessageIds = new Set<string>();
 export const processedMessageIds = new Set<string>();
 let qrPrintedOnce = false;
+let isInitializing = false;
+let reconnectTimer: NodeJS.Timeout | null = null;
+let reconnectAttempts = 0;
+
+const getWhatsAppVersion = async (): Promise<[number, number, number] | undefined> => {
+    try {
+        const waWeb = await fetchLatestWaWebVersion({});
+        if (waWeb?.version?.length === 3) {
+            return waWeb.version;
+        }
+    } catch (e) {
+        console.warn('[Baileys] Error consultando fetchLatestWaWebVersion:', (e as any)?.message);
+    }
+    try {
+        const latest = await fetchLatestBaileysVersion();
+        if (latest?.version?.length === 3) {
+            return latest.version;
+        }
+    } catch (e) {
+        console.warn('[Baileys] Error consultando fetchLatestBaileysVersion:', (e as any)?.message);
+    }
+    return undefined;
+};
 
 export const isMessageProcessed = (msgId: string | undefined): boolean => {
     if (!msgId) return false;
@@ -46,88 +68,122 @@ export const requestPairing = async (phoneNumber: string): Promise<string> => {
 };
 
 export const initWhatsAppClient = async (onMessageReceived: (msg: any) => Promise<void>) => {
-    // Si ya existe un socket anterior, desvincular sus listeners y cerrarlo limpiamente
-    if (sock) {
-        try {
-            sock.ev?.removeAllListeners?.('messages.upsert');
-            sock.ev?.removeAllListeners?.('connection.update');
-            sock.ev?.removeAllListeners?.('creds.update');
-            sock.end?.(undefined);
-        } catch (e) {
-            console.error('Error cerrando socket anterior:', e);
-        }
-        sock = null;
+    if (isInitializing) return;
+    isInitializing = true;
+
+    if (reconnectTimer) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
     }
 
-    const authDir = path.join(process.cwd(), 'baileys_auth_info');
-    if (!fs.existsSync(authDir)) {
-        fs.mkdirSync(authDir, { recursive: true });
-    }
-    const { state, saveCreds } = await useMultiFileAuthState(authDir);
-
-    sock = makeWASocket({
-        auth: state,
-        printQRInTerminal: false,
-        logger: pino({ level: 'silent' }) as any,
-        browser: Browsers.macOS('Desktop'),
-        syncFullHistory: false,
-        markOnlineOnConnect: false
-    });
-
-    sock.ev.on('connection.update', (update: any) => {
-        const { connection, lastDisconnect, qr } = update;
-
-        if (qr) {
-            latestQrUrl = 'https://api.qrserver.com/v1/create-qr-code/?size=400x400&data=' + encodeURIComponent(qr);
-            if (!qrPrintedOnce) {
-                qrPrintedOnce = true;
-                console.log('\n=========================================');
-                console.log('🩺 VINCULACIÓN EN VIVO (MÉDICA COLOMBIA):');
-                console.log('👉 https://medica-colombia-bot-production.up.railway.app/api/qr');
-                qrcode.generate(qr, { small: true });
-                console.log('=========================================\n');
+    try {
+        // Si ya existe un socket anterior, desvincular sus listeners y cerrarlo limpiamente
+        if (sock) {
+            try {
+                sock.ev?.removeAllListeners?.('messages.upsert');
+                sock.ev?.removeAllListeners?.('connection.update');
+                sock.ev?.removeAllListeners?.('creds.update');
+                sock.end?.(undefined);
+            } catch (e) {
+                console.error('Error cerrando socket anterior:', e);
             }
+            sock = null;
         }
 
-        if (connection === 'close') {
-            isWhatsAppConnected = false;
-            const shouldReconnect = (lastDisconnect?.error as any)?.output?.statusCode !== DisconnectReason.loggedOut;
-            if (shouldReconnect) {
-                setTimeout(() => initWhatsAppClient(onMessageReceived), 3000);
-            } else {
-                console.log('[Baileys] La sesión fue cerrada desde el celular. Limpiando credenciales y generando nuevo QR...');
-                try {
-                    if (fs.existsSync(authDir)) {
-                        fs.rmSync(authDir, { recursive: true, force: true });
+        const authDir = path.join(process.cwd(), 'baileys_auth_info');
+        if (!fs.existsSync(authDir)) {
+            fs.mkdirSync(authDir, { recursive: true });
+        }
+        const { state, saveCreds } = await useMultiFileAuthState(authDir);
+        const version = await getWhatsAppVersion();
+        console.log('[Baileys] Iniciando conexión WhatsApp Web...', version ? `Versión WA: ${version.join('.')}` : '(versión por defecto)');
+
+        sock = makeWASocket({
+            ...(version ? { version } : {}),
+            auth: state,
+            printQRInTerminal: false,
+            logger: pino({ level: 'silent' }) as any,
+            browser: Browsers.ubuntu('Chrome'),
+            syncFullHistory: false,
+            markOnlineOnConnect: false
+        });
+
+        sock.ev.on('connection.update', (update: any) => {
+            const { connection, lastDisconnect, qr } = update;
+
+            if (qr) {
+                reconnectAttempts = 0;
+                latestQrUrl = 'https://api.qrserver.com/v1/create-qr-code/?size=400x400&data=' + encodeURIComponent(qr);
+                if (!qrPrintedOnce) {
+                    qrPrintedOnce = true;
+                    console.log('\n=========================================');
+                    console.log('🩺 VINCULACIÓN EN VIVO (MÉDICA COLOMBIA):');
+                    console.log('👉 https://medica-colombia-bot-production.up.railway.app/api/qr');
+                    qrcode.generate(qr, { small: true });
+                    console.log('=========================================\n');
+                }
+            }
+
+            if (connection === 'close') {
+                isWhatsAppConnected = false;
+                const statusCode = (lastDisconnect?.error as any)?.output?.statusCode;
+                const errMsg = (lastDisconnect?.error as any)?.message || 'Desconexión';
+                console.log(`[Baileys] Conexión cerrada (código: ${statusCode ?? 'desconocido'}, motivo: ${errMsg})`);
+
+                const isLoggedOut = statusCode === DisconnectReason.loggedOut;
+                if (!isLoggedOut) {
+                    const delay = Math.min(3000 * Math.pow(2, reconnectAttempts), 60000);
+                    reconnectAttempts++;
+                    console.log(`[Baileys] Reintentando conexión en ${Math.round(delay / 1000)}s...`);
+                    reconnectTimer = setTimeout(() => initWhatsAppClient(onMessageReceived), delay);
+                } else {
+                    console.log('[Baileys] La sesión fue cerrada desde el celular (401). Limpiando credenciales y generando nuevo QR...');
+                    latestQrUrl = null;
+                    reconnectAttempts = 0;
+                    try {
+                        if (fs.existsSync(authDir)) {
+                            for (const entry of fs.readdirSync(authDir)) {
+                                fs.rmSync(path.join(authDir, entry), { recursive: true, force: true });
+                            }
+                        }
+                    } catch (e) {
+                        console.error('Error borrando llaves:', e);
                     }
-                } catch (e) {
-                    console.error('Error borrando llaves:', e);
+                    qrPrintedOnce = false;
+                    reconnectTimer = setTimeout(() => initWhatsAppClient(onMessageReceived), 2000);
                 }
+            } else if (connection === 'open') {
+                isWhatsAppConnected = true;
+                latestQrUrl = null;
+                reconnectAttempts = 0;
                 qrPrintedOnce = false;
-                setTimeout(() => initWhatsAppClient(onMessageReceived), 2000);
+                console.log('✅ ¡Cliente de WhatsApp Web conectado y listo para Médica Colombia S.A.S.! (Baileys)');
             }
-        } else if (connection === 'open') {
-            isWhatsAppConnected = true;
-            latestQrUrl = null;
-            console.log('✅ ¡Cliente de WhatsApp Web conectado y listo para Médica Colombia S.A.S.! (Baileys)');
-        }
-    });
+        });
 
-    sock.ev.on('creds.update', saveCreds);
+        sock.ev.on('creds.update', saveCreds);
 
-    sock.ev.on('messages.upsert', async (m: any) => {
-        if (m.type === 'notify') {
-            for (const msg of m.messages) {
-                if (!msg?.message) continue;
-                const msgId = msg.key?.id;
-                if (msgId && isMessageProcessed(msgId)) {
-                    console.log(`[Deduplicación Baileys] Mensaje ${msgId} ya procesado. Omitiendo duplicado.`);
-                    continue;
+        sock.ev.on('messages.upsert', async (m: any) => {
+            if (m.type === 'notify') {
+                for (const msg of m.messages) {
+                    if (!msg?.message) continue;
+                    const msgId = msg.key?.id;
+                    if (msgId && isMessageProcessed(msgId)) {
+                        console.log(`[Deduplicación Baileys] Mensaje ${msgId} ya procesado. Omitiendo duplicado.`);
+                        continue;
+                    }
+                    await onMessageReceived(msg);
                 }
-                await onMessageReceived(msg);
             }
-        }
-    });
+        });
+    } catch (error: any) {
+        console.error('[Baileys] Error inicializando cliente:', error);
+        const delay = Math.min(5000 * Math.pow(2, reconnectAttempts), 60000);
+        reconnectAttempts++;
+        reconnectTimer = setTimeout(() => initWhatsAppClient(onMessageReceived), delay);
+    } finally {
+        isInitializing = false;
+    }
 };
 
 export const sendWhatsAppMessage = async (to: string, body: string): Promise<any> => {

@@ -126,7 +126,7 @@ app.get('/api/qr', (req: Request, res: Response) => {
                 <!-- TAB QR -->
                 <div id="tab-qr" class="tab-content active">
                     <p style="color:#8696a0;font-size:14px;margin-bottom:12px;">En WhatsApp: <strong>Dispositivos vinculados > Vincular dispositivo</strong></p>
-                    <div class="qr-box">
+                    <div id="qr-container" class="qr-box">
                         ${latestQrUrl 
                             ? `<img id="qr-img" src="${latestQrUrl}" width="300" height="300" alt="Código QR WhatsApp" />`
                             : `<div style="width:300px;height:300px;display:flex;align-items:center;justify-content:center;color:#333;font-weight:600;">Generando código QR...</div>`
@@ -221,13 +221,18 @@ app.get('/api/qr', (req: Request, res: Response) => {
                         if (data.whatsappConnected) {
                             window.location.reload();
                         } else if (data.qrUrl) {
+                            const container = document.getElementById('qr-container');
                             const img = document.getElementById('qr-img');
-                            if (img && img.src !== data.qrUrl) {
-                                img.src = data.qrUrl;
+                            if (img) {
+                                if (img.src !== data.qrUrl) {
+                                    img.src = data.qrUrl;
+                                }
+                            } else if (container) {
+                                container.innerHTML = '<img id="qr-img" src="' + data.qrUrl + '" width="300" height="300" alt="Código QR WhatsApp" />';
                             }
                         }
                     } catch (e) {}
-                }, 8000);
+                }, 4000);
             </script>
         </body>
         </html>
